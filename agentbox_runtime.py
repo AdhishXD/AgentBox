@@ -12,7 +12,11 @@ import yaml
 from sandbox_worker import workspace_parts
 
 
-IMAGE = "agentbox-read-file:local"
+IMAGE = "agentbox:local"
+TOOL_ARGUMENTS = {
+    "read_file": {"path"},
+    "write_file": {"path", "content"},
+}
 
 
 def load_task(path):
@@ -69,7 +73,7 @@ class SandboxError(Exception):
     pass
 
 
-class ReadSandbox:
+class WorkspaceSandbox:
     def __init__(self, deadline):
         self.name = f"agentbox-{uuid.uuid4().hex}"
         self.deadline = deadline
@@ -149,17 +153,20 @@ class ReadSandbox:
 def tool_decision(tool, args, allowed, approvals):
     if tool not in allowed:
         return "blocked", "tool is not allowed by policy"
-    if tool != "read_file":
+    if tool not in TOOL_ARGUMENTS:
         return "blocked", "tool is unavailable in this milestone"
-    if not isinstance(args, dict) or args.keys() != {"path"}:
-        return "blocked", "read_file requires exactly one argument named path"
+    if not isinstance(args, dict) or args.keys() != TOOL_ARGUMENTS[tool]:
+        required = ", ".join(sorted(TOOL_ARGUMENTS[tool]))
+        return "blocked", f"{tool} requires these arguments: {required}"
+    if tool == "write_file" and not isinstance(args["content"], str):
+        return "blocked", "write_file content must be a string"
     try:
         workspace_parts(args["path"])
     except ValueError as error:
         return "blocked", str(error)
     if tool in approvals:
         return "needs_approval", "no approval channel is available"
-    return "allowed", "read_file is allowed by policy"
+    return "allowed", f"{tool} is allowed by policy"
 
 
 def run(task_path, policy_path):
@@ -175,7 +182,7 @@ def run(task_path, policy_path):
     try:
         files, script = load_task(task_path)
         allowed, approvals, max_calls, max_seconds = load_policy(policy_path)
-        sandbox = ReadSandbox(started + max_seconds)
+        sandbox = WorkspaceSandbox(started + max_seconds)
         sandbox.start(files)
         calls = 0
         for turn in script:
@@ -194,7 +201,7 @@ def run(task_path, policy_path):
             active_call = calls
             if decision == "allowed":
                 try:
-                    result = sandbox.worker("read_file", args["path"])
+                    result = sandbox.worker(tool, args)
                 except SandboxError as error:
                     result = f"Error: {error}"
             else:

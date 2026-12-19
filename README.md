@@ -1,8 +1,8 @@
 # AgentBox
 
-This milestone runs a scripted agent with the `read_file` tool. Each run seeds
-its own workspace inside a disposable, network-isolated Docker container. The
-controller checks tool policy before asking the container to read a file.
+This milestone runs a scripted agent with `read_file` and `write_file`. Each
+run seeds its own workspace inside a disposable, network-isolated Docker
+container. The controller checks tool policy before each file operation.
 
 ## Setup and run
 
@@ -14,10 +14,11 @@ Create `task.json`:
 
 ```json
 {
-  "task": "Read the notes",
+  "task": "Read the notes and save a summary",
   "workspace_files": {"notes.txt": "Meeting notes"},
   "script": [
     {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}},
+    {"tool_call": {"name": "write_file", "args": {"path": "summary.md", "content": "Meeting summary"}}},
     {"text": "Done."}
   ]
 }
@@ -27,7 +28,7 @@ Create `policy.yaml`:
 
 ```yaml
 tools:
-  allowed: [read_file]
+  allowed: [read_file, write_file]
   require_approval: []
 budget:
   max_tool_calls: 20
@@ -37,11 +38,13 @@ budget:
 Run `./agentbox run --task task.json --policy policy.yaml --out trace.json`.
 Read `trace.json` to see the call, policy decision, result, and text turn.
 
-The tool reads regular UTF-8 files up to 1 MiB. Workspace paths are relative.
-Parent path components and symbolic links are rejected. Denials and read
-errors become tool results and the script continues. Approval-required reads
-are denied until an interactive approval channel is implemented. A call
-attempted after the call cap stops the run with `budget_exceeded`.
+Both tools support regular UTF-8 files up to 1 MiB. `write_file` creates
+missing parent directories and replaces an existing file only after the
+new contents have been written. Workspace paths are relative. Parent path
+components and symbolic links are rejected. Denials and file errors become
+tool results and the script continues. Calls requiring approval are denied
+until an interactive approval channel is implemented. A call attempted
+after the call cap stops the run with `budget_exceeded`.
 
 ## Verify
 

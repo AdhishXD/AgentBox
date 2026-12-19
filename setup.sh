@@ -10,4 +10,4 @@ if ! python3 -m venv .venv; then
     python3 -m venv .venv
 fi
 .venv/bin/python3 -m pip install --disable-pip-version-check -r requirements.txt
-docker build --tag agentbox-read-file:local .
+docker build --tag agentbox:local .

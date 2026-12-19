@@ -1,14 +1,15 @@
 """File operations executed inside the container."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 import os
 import stat
 import sys
+import uuid
 
 
 WORKSPACE = "/workspace"
-MAX_READ_BYTES = 1024 * 1024
+MAX_FILE_BYTES = 1024 * 1024
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -62,10 +63,35 @@ def read_file(path):
         with os.fdopen(fd, "rb") as file:
             if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
                 raise ValueError("path must name a regular file")
-            content = file.read(MAX_READ_BYTES + 1)
-    if len(content) > MAX_READ_BYTES:
+            content = file.read(MAX_FILE_BYTES + 1)
+    if len(content) > MAX_FILE_BYTES:
         raise ValueError("file exceeds the 1 MiB read limit")
     return content.decode("utf-8")
+
+
+def write_file(path, content):
+    data = content.encode("utf-8")
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError("content exceeds the 1 MiB write limit")
+    with workspace_parent(path, create=True) as (directory, filename):
+        try:
+            existing = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(existing.st_mode):
+                raise ValueError("destination must be a regular file")
+
+        temporary = f".agentbox-{uuid.uuid4().hex}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(temporary, flags, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(data)
+            os.replace(temporary, filename, src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=directory)
 
 
 def main():
@@ -75,7 +101,10 @@ def main():
             seed_workspace(request)
             result = ""
         elif sys.argv[1] == "read_file":
-            result = read_file(request)
+            result = read_file(request["path"])
+        elif sys.argv[1] == "write_file":
+            write_file(request["path"], request["content"])
+            result = "File written."
         else:
             raise ValueError("unknown worker operation")
         response = {"ok": True, "result": result}
