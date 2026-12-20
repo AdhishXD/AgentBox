@@ -1,3 +1,4 @@
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -55,18 +56,21 @@ class ShellCliTest(unittest.TestCase):
         self.directory = Path(directory.name)
 
     def prepare_run(self, commands, policy):
-        task = self.directory / "task.json"
-        task.write_text(json.dumps({
+        return self.prepare_task(self.directory, {
             "task": "Work with the notes",
             "workspace_files": {"notes one.txt": "draft|review\n"},
             "script": [
                 {"tool_call": {"name": "shell", "args": {"command": command}}}
                 for command in commands
             ] + [{"text": "Script continued."}],
-        }), encoding="utf-8")
-        policy_path = self.directory / "policy.yaml"
+        }, policy)
+
+    def prepare_task(self, directory, task_data, policy):
+        task = directory / "task.json"
+        task.write_text(json.dumps(task_data), encoding="utf-8")
+        policy_path = directory / "policy.yaml"
         policy_path.write_text(policy, encoding="utf-8")
-        out = self.directory / "trace.json"
+        out = directory / "trace.json"
         out.unlink(missing_ok=True)
         args = [str(ROOT / "agentbox"), "run", "--task", str(task),
                 "--policy", str(policy_path), "--out", str(out)]
@@ -80,8 +84,8 @@ class ShellCliTest(unittest.TestCase):
         self.assertEqual(process.returncode, 0 if trace["status"] == "completed" else 1)
         return trace
 
-    def run_with_terminal(self, reply, inspect_container=False, interrupt=False, policy=APPROVAL_POLICY):
-        args, out = self.prepare_run(["cat 'notes one.txt'"], policy)
+    @contextmanager
+    def terminal_session(self, args, command):
         master, terminal = pty.openpty()
         try:
             with subprocess.Popen(
@@ -96,20 +100,30 @@ class ShellCliTest(unittest.TestCase):
                         ready, _, _ = select.select([master], [], [], remaining)
                         self.assertTrue(ready, prompt)
                         prompt += os.read(master, 1024)
-                    self.assertIn(b"cat 'notes one.txt'", prompt)
-                    if inspect_container:
-                        self.check_container_config()
-                    if interrupt:
-                        process.send_signal(signal.SIGINT)
-                    elif reply is not None:
-                        os.write(master, reply)
-                    self.assertEqual(process.wait(timeout=10), 1 if reply is None else 0)
+                    self.assertIn(command.encode("utf-8"), prompt)
+                    yield process, master
                 finally:
                     if process.poll() is None:
-                        process.kill()
+                        process.send_signal(signal.SIGINT)
+                        try:
+                            process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
         finally:
             os.close(master)
             os.close(terminal)
+
+    def run_with_terminal(self, reply, inspect_container=False, interrupt=False, policy=APPROVAL_POLICY):
+        command = "cat 'notes one.txt'"
+        args, out = self.prepare_run([command], policy)
+        with self.terminal_session(args, command) as (process, terminal):
+            if inspect_container:
+                self.check_container_config()
+            if interrupt:
+                process.send_signal(signal.SIGINT)
+            elif reply is not None:
+                os.write(terminal, reply)
+            self.assertEqual(process.wait(timeout=10), 1 if reply is None else 0)
         return json.loads(out.read_text(encoding="utf-8"))
 
     def check_container_config(self):
@@ -216,3 +230,56 @@ class ShellCliTest(unittest.TestCase):
         self.assertEqual(trace["status"], "budget_exceeded", trace)
         self.assertIn("waiting for approval", trace["steps"][-1]["result"])
         self.assertEqual(self.sandbox_containers(), [])
+
+    def test_three_overlapping_runs_keep_workspace_and_lifecycle_isolated(self):
+        existing = set(self.sandbox_containers())
+        policy = APPROVAL_POLICY.replace("allowed: [shell]", "allowed: [read_file, write_file, shell]")
+        policy = policy.replace("max_seconds: 20", "max_seconds: 30")
+        command = "cat notes.txt"
+        runs = []
+        with ExitStack() as sessions:
+            for number in (1, 2, 3):
+                directory = self.directory / str(number)
+                directory.mkdir()
+                original = f"original from run {number}\n"
+                updated = f"updated by run {number}\n"
+                args, out = self.prepare_task(directory, {
+                    "task": "Update workspace notes",
+                    "workspace_files": {"notes.txt": original},
+                    "script": [
+                        {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}},
+                        {"tool_call": {
+                            "name": "write_file", "args": {"path": "notes.txt", "content": updated},
+                        }},
+                        {"tool_call": {"name": "shell", "args": {"command": command}}},
+                    ],
+                }, policy)
+                process, terminal = sessions.enter_context(self.terminal_session(args, command))
+                runs.append((process, terminal, out, original, updated))
+
+            self.assertEqual(len(set(self.sandbox_containers()) - existing), 3)
+            self.assertTrue(all(process.poll() is None for process, *_ in runs))
+
+            stopped, _, out, original, _ = runs[0]
+            stopped.send_signal(signal.SIGINT)
+            self.assertEqual(stopped.wait(timeout=10), 1)
+            trace = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(trace["status"], "stopped", trace)
+            self.assertEqual(
+                [step["result"] for step in steps_of_type(trace, "tool_result")],
+                [original, "File written.", "Error: operator interrupted the run"],
+            )
+            self.assertEqual(len(set(self.sandbox_containers()) - existing), 2)
+
+            for process, terminal, *_ in runs[1:]:
+                self.assertIsNone(process.poll())
+                os.write(terminal, b"y\n")
+            for process, _, out, original, updated in runs[1:]:
+                self.assertEqual(process.wait(timeout=10), 0)
+                trace = json.loads(out.read_text(encoding="utf-8"))
+                self.assertEqual(trace["status"], "completed", trace)
+                self.assertEqual(
+                    [step["result"] for step in steps_of_type(trace, "tool_result")],
+                    [original, "File written.", updated],
+                )
+        self.assertEqual(set(self.sandbox_containers()), existing)

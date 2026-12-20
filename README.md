@@ -76,3 +76,9 @@ flag and message when truncated.
 Run `python3 -m unittest discover -s tests -v` for worker and parser tests. After setup,
 run `AGENTBOX_TEST_DOCKER=1 .venv/bin/python3 -m unittest discover -s tests -v`
 to include the CLI integration tests against Docker.
+
+To run several agents at once, start `./agentbox run` separately for each task
+and assign each run a different `--out` path. Each invocation creates its own
+container, workspace, policy state, and trace. The integration suite checks
+three overlapping runs and verifies that interrupting one leaves the other
+two able to finish with their own data.
