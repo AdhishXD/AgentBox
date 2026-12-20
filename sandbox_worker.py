@@ -1,8 +1,9 @@
-"""File operations executed inside the container."""
+"""Trusted tool entry point inside the container."""
 
 from contextlib import contextmanager, suppress
 import json
 import os
+import shutil
 import stat
 import sys
 import uuid
@@ -11,6 +12,7 @@ import uuid
 WORKSPACE = "/workspace"
 MAX_FILE_BYTES = 1024 * 1024
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+IMAGE_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 
 def workspace_parts(path):
@@ -94,7 +96,26 @@ def write_file(path, content):
                 os.unlink(temporary, dir_fd=directory)
 
 
+def exec_command(argv):
+    executable = shutil.which(argv[0], path=IMAGE_PATH)
+    if executable is None:
+        print(f"{argv[0]}: executable is unavailable in the sandbox", file=sys.stderr)
+        return 127
+    os.dup2(sys.stdout.fileno(), sys.stderr.fileno())
+    try:
+        os.execve(executable, argv, {
+            "PATH": IMAGE_PATH,
+            "LANG": "C.UTF-8",
+            "HOME": WORKSPACE,
+        })
+    except OSError as error:
+        print(f"{argv[0]}: {error.strerror}", file=sys.stderr)
+        return 126
+
+
 def main():
+    if sys.argv[1] == "shell":
+        return exec_command(sys.argv[2:])
     try:
         request = json.load(sys.stdin)
         if sys.argv[1] == "seed":
@@ -116,4 +137,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

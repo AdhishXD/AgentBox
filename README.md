@@ -1,8 +1,8 @@
 # AgentBox
 
-This milestone runs a scripted agent with `read_file` and `write_file`. Each
+AgentBox runs a scripted agent with `read_file`, `write_file`, and `shell`. Each
 run seeds its own workspace inside a disposable, network-isolated Docker
-container. The controller checks tool policy before each file operation.
+container. The controller checks policy before each tool call.
 
 ## Setup and run
 
@@ -19,6 +19,7 @@ Create `task.json`:
   "script": [
     {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}},
     {"tool_call": {"name": "write_file", "args": {"path": "summary.md", "content": "Meeting summary"}}},
+    {"tool_call": {"name": "shell", "args": {"command": "cat summary.md"}}},
     {"text": "Done."}
   ]
 }
@@ -28,7 +29,9 @@ Create `policy.yaml`:
 
 ```yaml
 tools:
-  allowed: [read_file, write_file]
+  allowed: [read_file, write_file, shell]
+  shell:
+    allowed_commands: [ls, cat, grep, python3]
   require_approval: []
 budget:
   max_tool_calls: 20
@@ -38,16 +41,38 @@ budget:
 Run `./agentbox run --task task.json --policy policy.yaml --out trace.json`.
 Read `trace.json` to see the call, policy decision, result, and text turn.
 
-Both tools support regular UTF-8 files up to 1 MiB. `write_file` creates
+Both file tools support regular UTF-8 files up to 1 MiB. `write_file` creates
 missing parent directories and replaces an existing file only after the
 new contents have been written. Workspace paths are relative. Parent path
 components and symbolic links are rejected. Denials and file errors become
-tool results and the script continues. Calls requiring approval are denied
-until an interactive approval channel is implemented. A call attempted
-after the call cap stops the run with `budget_exceeded`.
+tool results and the script continues. A call attempted after the call cap
+stops the run with `budget_exceeded`.
+
+## Command policy and isolation
+
+`shell` accepts one executable name with quoted or escaped arguments on
+a single line. The name must exactly match an entry in
+`tools.shell.allowed_commands`. Executables resolve in fixed directories
+in the read-only image, and the launcher starts them directly in `/workspace`.
+Pipes, chaining, redirection, and shell expansion syntax outside quoted or
+escaped arguments are rejected.
+
+The allowlist governs the initial executable. Granting an interpreter such
+as `python3` grants code execution with access to the container's workspace,
+including file operations and child processes. Treat that grant accordingly.
+The container runs unprivileged with external networking disabled, no host
+mounts, and resource limits. The controller removes the container when the
+run ends, including on a wall-clock timeout or Ctrl+C.
+
+Set `require_approval: [shell]` to ask a terminal operator about each
+otherwise-allowed command. Enter `y` to approve. Declines and noninteractive
+runs block the call. File tools requiring approval are blocked. The trace
+records approval decisions, combined stdout and stderr, and the command's
+exit code. Combined output retains at most the first 64 KiB, with a trace
+flag and message when truncated.
 
 ## Verify
 
-Run `python3 -m unittest discover -s tests -v` for worker tests. After setup,
+Run `python3 -m unittest discover -s tests -v` for worker and parser tests. After setup,
 run `AGENTBOX_TEST_DOCKER=1 .venv/bin/python3 -m unittest discover -s tests -v`
 to include the CLI integration tests against Docker.

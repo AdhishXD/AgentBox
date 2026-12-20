@@ -1,21 +1,29 @@
 import argparse
 import json
+import os
 from pathlib import Path
+import select
+import selectors
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import uuid
 
 import yaml
 
 from sandbox_worker import workspace_parts
+from shell_command import command_argv
 
 
 IMAGE = "agentbox:local"
+WORKER = ["/usr/local/bin/python3", "-I", "/opt/agentbox/worker.py"]
+MAX_SHELL_OUTPUT_BYTES = 64 * 1024
 TOOL_ARGUMENTS = {
     "read_file": {"path"},
     "write_file": {"path", "content"},
+    "shell": {"command"},
 }
 
 
@@ -53,7 +61,14 @@ def load_policy(path):
         raise ValueError("policy requires tools and budget mappings")
     allowed = tools.get("allowed")
     approvals = tools.get("require_approval", [])
-    for name, values in (("allowed", allowed), ("require_approval", approvals)):
+    shell = tools.get("shell", {})
+    if not isinstance(shell, dict):
+        raise ValueError("tools.shell must be a mapping")
+    commands = shell.get("allowed_commands", [])
+    for name, values in (
+        ("allowed", allowed), ("require_approval", approvals),
+        ("shell.allowed_commands", commands),
+    ):
         if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
             raise ValueError(f"tools.{name} must be a list of strings")
     max_calls = budget.get("max_tool_calls")
@@ -62,7 +77,7 @@ def load_policy(path):
         raise ValueError("budget.max_tool_calls must be a nonnegative integer")
     if type(max_seconds) not in (int, float) or not 0 < max_seconds < sys.float_info.max:
         raise ValueError("budget.max_seconds must be a positive finite number")
-    return set(allowed), set(approvals), max_calls, max_seconds
+    return set(allowed), set(approvals), set(commands), max_calls, max_seconds
 
 
 class BudgetExceeded(Exception):
@@ -106,9 +121,9 @@ class WorkspaceSandbox:
         self.create_attempted = True
         self.docker([
             "create", "--pull=never", "--name", self.name,
-            "--network", "none", "--read-only", "--cap-drop", "ALL",
+            "--network", "none", "--read-only", "--cap-drop", "ALL", "--init",
             "--security-opt", "no-new-privileges",
-            "--pids-limit", "32", "--memory", "96m", "--log-driver", "none",
+            "--pids-limit", "32", "--memory", "96m", "--cpus", "1", "--log-driver", "none",
             "--tmpfs", "/workspace:rw,nosuid,nodev,noexec,size=16m,uid=65532,gid=65532,mode=0700",
             IMAGE,
         ])
@@ -117,7 +132,7 @@ class WorkspaceSandbox:
 
     def worker(self, operation, request):
         output = self.docker(
-            ["exec", "-i", self.name, "python3", "/opt/agentbox/worker.py", operation],
+            ["exec", "-i", self.name, *WORKER, operation],
             payload=json.dumps(request),
         )
         try:
@@ -133,6 +148,43 @@ class WorkspaceSandbox:
         if not response["ok"]:
             raise SandboxError(response["result"])
         return response["result"]
+
+    def shell(self, argv):
+        self.remaining_time()
+        command = ["docker", "exec", "--workdir", "/workspace", self.name, *WORKER, "shell", *argv]
+        captured = bytearray()
+        truncated = False
+        try:
+            with subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+            ) as process:
+                try:
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(process.stdout, selectors.EVENT_READ)
+                        while selector.select(timeout=self.remaining_time()):
+                            chunk = os.read(process.stdout.fileno(), 8192)
+                            if not chunk:
+                                break
+                            space = MAX_SHELL_OUTPUT_BYTES - len(captured)
+                            captured.extend(chunk[:space])
+                            truncated |= len(chunk) > space
+                        else:
+                            raise BudgetExceeded("wall-clock time limit reached")
+                    exit_code = process.wait(timeout=self.remaining_time())
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        except subprocess.TimeoutExpired as error:
+            raise BudgetExceeded("wall-clock time limit reached") from error
+        except OSError as error:
+            raise SandboxError(f"could not run sandbox command: {error}") from error
+
+        result = captured.decode("utf-8", errors="replace")
+        if truncated:
+            result += "\n[output truncated at 64 KiB]"
+        if exit_code:
+            result = f"Error: command exited with status {exit_code}\n{result}"
+        return {"result": result, "exit_code": exit_code, "truncated": truncated}
 
     def close(self):
         if not self.create_attempted:
@@ -150,23 +202,49 @@ class WorkspaceSandbox:
             raise SandboxError(f"container cleanup failed: {process.stderr.strip()}")
 
 
-def tool_decision(tool, args, allowed, approvals):
+def tool_decision(tool, args, allowed, approvals, shell_commands):
     if tool not in allowed:
-        return "blocked", "tool is not allowed by policy"
+        return "blocked", "tool is not allowed by policy", None
     if tool not in TOOL_ARGUMENTS:
-        return "blocked", "tool is unavailable in this milestone"
+        return "blocked", "tool is unavailable in this milestone", None
     if not isinstance(args, dict) or args.keys() != TOOL_ARGUMENTS[tool]:
         required = ", ".join(sorted(TOOL_ARGUMENTS[tool]))
-        return "blocked", f"{tool} requires these arguments: {required}"
+        return "blocked", f"{tool} requires these arguments: {required}", None
     if tool == "write_file" and not isinstance(args["content"], str):
-        return "blocked", "write_file content must be a string"
+        return "blocked", "write_file content must be a string", None
+    payload = args
     try:
-        workspace_parts(args["path"])
+        if tool == "shell":
+            payload = command_argv(args["command"])
+            if payload[0] not in shell_commands:
+                return "blocked", "executable is not allowed by shell policy", None
+        else:
+            workspace_parts(args["path"])
     except ValueError as error:
-        return "blocked", str(error)
+        return "blocked", str(error), None
     if tool in approvals:
-        return "needs_approval", "no approval channel is available"
-    return "allowed", f"{tool} is allowed by policy"
+        reason = "operator approval is required" if tool == "shell" else "no approval channel is available"
+        return "needs_approval", reason, payload
+    return "allowed", f"{tool} is allowed by policy", payload
+
+
+def approve_shell(command, remaining_time):
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return "blocked", "no interactive terminal is available for approval"
+
+    terminal = sys.stdin.fileno()
+    try:
+        termios.tcflush(terminal, termios.TCIFLUSH)
+    except termios.error:
+        return "blocked", "could not prepare the terminal for approval"
+    # Display the literal request escaped so it cannot change the terminal prompt.
+    print(f"Approve shell command {json.dumps(command)}? [y/N] ", file=sys.stderr, flush=True)
+    readable, _, _ = select.select([terminal], [], [], remaining_time())
+    if not readable:
+        raise BudgetExceeded("wall-clock time limit reached while waiting for approval")
+    if os.read(terminal, 4096).strip().lower() in (b"y", b"yes"):
+        return "allowed", "operator approved the command"
+    return "blocked", "operator declined the command"
 
 
 def run(task_path, policy_path):
@@ -181,7 +259,7 @@ def run(task_path, policy_path):
 
     try:
         files, script = load_task(task_path)
-        allowed, approvals, max_calls, max_seconds = load_policy(policy_path)
+        allowed, approvals, shell_commands, max_calls, max_seconds = load_policy(policy_path)
         sandbox = WorkspaceSandbox(started + max_seconds)
         sandbox.start(files)
         calls = 0
@@ -195,18 +273,24 @@ def run(task_path, policy_path):
             calls += 1
             tool = turn["tool_call"]["name"]
             args = turn["tool_call"].get("args")
-            decision, reason = tool_decision(tool, args, allowed, approvals)
+            decision, reason, payload = tool_decision(tool, args, allowed, approvals, shell_commands)
             record("tool_call", call_id=calls, tool=tool, args=args)
             record("policy_decision", call_id=calls, decision=decision, reason=reason)
             active_call = calls
+            if tool == "shell" and decision == "needs_approval":
+                decision, reason = approve_shell(args["command"], sandbox.remaining_time)
+                record("policy_decision", call_id=calls, decision=decision, reason=reason)
             if decision == "allowed":
                 try:
-                    result = sandbox.worker(tool, args)
+                    if tool == "shell":
+                        result = sandbox.shell(payload)
+                    else:
+                        result = {"result": sandbox.worker(tool, payload)}
                 except SandboxError as error:
-                    result = f"Error: {error}"
+                    result = {"result": f"Error: {error}"}
             else:
-                result = f"Blocked: {reason}"
-            record("tool_result", call_id=calls, result=result)
+                result = {"result": f"Blocked: {reason}"}
+            record("tool_result", call_id=calls, **result)
             active_call = None
         sandbox.remaining_time()
     except BudgetExceeded as error:

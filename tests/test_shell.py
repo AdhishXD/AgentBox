@@ -1,0 +1,218 @@
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+from shell_command import command_argv
+
+
+ROOT = Path(__file__).resolve().parents[1]
+POLICY = """\
+tools:
+  allowed: [shell]
+  shell:
+    allowed_commands: [ls, cat, grep, python3]
+  require_approval: []
+budget:
+  max_tool_calls: 20
+  max_seconds: 20
+"""
+APPROVAL_POLICY = POLICY.replace("require_approval: []", "require_approval: [shell]")
+
+
+def steps_of_type(trace, step_type):
+    return [step for step in trace["steps"] if step["type"] == step_type]
+
+
+class CommandParserTest(unittest.TestCase):
+    def test_quoted_and_escaped_arguments(self):
+        self.assertEqual(
+            command_argv(r""" grep -F 'draft|review' notes\ one.txt "" """),
+            ["grep", "-F", "draft|review", "notes one.txt", ""],
+        )
+
+    def test_rejects_unsupported_syntax_and_invalid_commands(self):
+        for command in (
+            "ls | cat", "ls; cat notes.txt", "ls && ls", "cat notes.txt > summary.txt",
+            "cat $HOME", "cat *.txt", "ls\nls", "/usr/bin/ls", "./ls", "ls 'unfinished",
+            "ls \0", " ", "ls " + "x" * 4096, ["ls"],
+        ):
+            with self.subTest(command=str(command)[:80]), self.assertRaises(ValueError):
+                command_argv(command)
+
+
+@unittest.skipUnless(os.environ.get("AGENTBOX_TEST_DOCKER") == "1", "requires Docker image")
+class ShellCliTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def prepare_run(self, commands, policy):
+        task = self.directory / "task.json"
+        task.write_text(json.dumps({
+            "task": "Work with the notes",
+            "workspace_files": {"notes one.txt": "draft|review\n"},
+            "script": [
+                {"tool_call": {"name": "shell", "args": {"command": command}}}
+                for command in commands
+            ] + [{"text": "Script continued."}],
+        }), encoding="utf-8")
+        policy_path = self.directory / "policy.yaml"
+        policy_path.write_text(policy, encoding="utf-8")
+        out = self.directory / "trace.json"
+        out.unlink(missing_ok=True)
+        args = [str(ROOT / "agentbox"), "run", "--task", str(task),
+                "--policy", str(policy_path), "--out", str(out)]
+        return args, out
+
+    def run_task(self, commands, policy=POLICY, input_text=""):
+        args, out = self.prepare_run(commands, policy)
+        process = subprocess.run(args, capture_output=True, input=input_text, text=True, timeout=40)
+        self.assertTrue(out.is_file(), process.stderr)
+        trace = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(process.returncode, 0 if trace["status"] == "completed" else 1)
+        return trace
+
+    def run_with_terminal(self, reply, inspect_container=False, interrupt=False, policy=APPROVAL_POLICY):
+        args, out = self.prepare_run(["cat 'notes one.txt'"], policy)
+        master, terminal = pty.openpty()
+        try:
+            with subprocess.Popen(
+                args, stdin=terminal, stderr=terminal, stdout=subprocess.DEVNULL
+            ) as process:
+                try:
+                    prompt = b""
+                    deadline = time.monotonic() + 10
+                    while b"[y/N]" not in prompt:
+                        remaining = deadline - time.monotonic()
+                        self.assertGreater(remaining, 0, prompt)
+                        ready, _, _ = select.select([master], [], [], remaining)
+                        self.assertTrue(ready, prompt)
+                        prompt += os.read(master, 1024)
+                    self.assertIn(b"cat 'notes one.txt'", prompt)
+                    if inspect_container:
+                        self.check_container_config()
+                    if interrupt:
+                        process.send_signal(signal.SIGINT)
+                    elif reply is not None:
+                        os.write(master, reply)
+                    self.assertEqual(process.wait(timeout=10), 1 if reply is None else 0)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        finally:
+            os.close(master)
+            os.close(terminal)
+        return json.loads(out.read_text(encoding="utf-8"))
+
+    def check_container_config(self):
+        names = self.sandbox_containers()
+        self.assertEqual(len(names), 1, names)
+        config, = json.loads(subprocess.check_output(["docker", "inspect", *names], timeout=5))
+        host = config["HostConfig"]
+        self.assertEqual(host["NetworkMode"], "none")
+        self.assertTrue(host["ReadonlyRootfs"])
+        self.assertEqual(host["CapDrop"], ["ALL"])
+        self.assertIn("no-new-privileges", host["SecurityOpt"])
+        self.assertEqual(host["PidsLimit"], 32)
+        self.assertFalse(host["Binds"])
+        self.assertFalse(any(mount["Type"] == "bind" for mount in config["Mounts"]))
+        self.assertEqual(config["Config"]["User"], "65532:65532")
+
+    def sandbox_containers(self):
+        return subprocess.check_output(
+            ["docker", "ps", "-a", "--filter", "ancestor=agentbox:local", "--format", "{{.Names}}"],
+            text=True, timeout=5,
+        ).splitlines()
+
+    def test_allowed_commands_run_inside_workspace_with_only_loopback(self):
+        inspect_network = (
+            "python3 -c 'import os; from pathlib import Path; print(os.getcwd()); "
+            'print([p.name for p in Path("/sys/class/net").iterdir() '
+            'if p.is_dir() and int((p / "flags").read_text(), 16) & 1])\''
+        )
+        trace = self.run_task([
+            "ls", "cat 'notes one.txt'", "grep -F 'draft|review' 'notes one.txt'",
+            inspect_network,
+        ])
+        self.assertEqual(trace["status"], "completed", trace)
+        results = steps_of_type(trace, "tool_result")
+        self.assertEqual([step["exit_code"] for step in results], [0] * 4, results)
+        self.assertEqual(
+            [step["result"] for step in results],
+            ["notes one.txt\n", "draft|review\n", "draft|review\n", "/workspace\n['lo']\n"],
+        )
+
+    def test_executable_names_must_match_exactly(self):
+        trace = self.run_task(["cats", "printf sample", "/usr/bin/cat 'notes one.txt'", "ls | cat"])
+        self.assertEqual(trace["status"], "completed", trace)
+        decisions = steps_of_type(trace, "policy_decision")
+        self.assertEqual([step["decision"] for step in decisions], ["blocked"] * 4)
+        self.assertIn("not allowed by shell policy", decisions[0]["reason"])
+        self.assertIn("bare executable name", decisions[2]["reason"])
+        self.assertIn("unsupported shell syntax", decisions[3]["reason"])
+
+    def test_output_combines_streams_and_preserves_failure_status(self):
+        trace = self.run_task([
+            """python3 -u -c 'import sys; print("out"); print("err", file=sys.stderr); sys.exit(3)'""",
+            """python3 -c 'print("x" * 70000)'""",
+        ])
+        self.assertEqual(trace["status"], "completed", trace)
+        failure, truncated = steps_of_type(trace, "tool_result")
+        self.assertEqual(failure["exit_code"], 3)
+        self.assertEqual(failure["result"], "Error: command exited with status 3\nout\nerr\n")
+        self.assertEqual(truncated["exit_code"], 0)
+        self.assertTrue(truncated["truncated"])
+        self.assertEqual(truncated["result"], "x" * 65536 + "\n[output truncated at 64 KiB]")
+        self.assertEqual(trace["steps"][-1]["output"], "Script continued.")
+
+    def test_noninteractive_input_cannot_approve(self):
+        trace = self.run_task(["cat 'notes one.txt'"], APPROVAL_POLICY, input_text="y\n")
+        self.assertEqual(trace["status"], "completed", trace)
+        decisions = steps_of_type(trace, "policy_decision")
+        self.assertEqual([step["decision"] for step in decisions], ["needs_approval", "blocked"])
+        self.assertIn("no interactive terminal", decisions[-1]["reason"])
+
+    def test_terminal_approval_and_decline(self):
+        for reply, outcome in ((b"y\n", "allowed"), (b"n\n", "blocked")):
+            with self.subTest(outcome=outcome):
+                trace = self.run_with_terminal(reply, inspect_container=(outcome == "allowed"))
+                decisions = steps_of_type(trace, "policy_decision")
+                self.assertEqual([step["decision"] for step in decisions], ["needs_approval", outcome])
+                result, = steps_of_type(trace, "tool_result")
+                if outcome == "allowed":
+                    self.assertEqual(result["result"], "draft|review\n")
+                else:
+                    self.assertIn("operator declined", result["result"])
+                self.assertEqual(self.sandbox_containers(), [])
+
+    def test_shell_deadline_cleans_up_container(self):
+        policy = POLICY.replace("max_seconds: 20", "max_seconds: 4")
+        started = time.monotonic()
+        trace = self.run_task(["python3 -c 'import time; time.sleep(30)'"], policy)
+        self.assertLess(time.monotonic() - started, 9)
+        self.assertEqual(trace["status"], "budget_exceeded", trace)
+        decision, = steps_of_type(trace, "policy_decision")
+        self.assertEqual(decision["decision"], "allowed")
+        self.assertIn("wall-clock", trace["steps"][-1]["result"])
+        self.assertEqual(self.sandbox_containers(), [])
+
+    def test_interrupt_during_approval_cleans_up_container(self):
+        trace = self.run_with_terminal(None, interrupt=True)
+        self.assertEqual(trace["status"], "stopped", trace)
+        self.assertIn("operator interrupted", trace["steps"][-1]["result"])
+        self.assertEqual(self.sandbox_containers(), [])
+
+    def test_approval_deadline_cleans_up_container(self):
+        policy = APPROVAL_POLICY.replace("max_seconds: 20", "max_seconds: 4")
+        trace = self.run_with_terminal(None, policy=policy)
+        self.assertEqual(trace["status"], "budget_exceeded", trace)
+        self.assertIn("waiting for approval", trace["steps"][-1]["result"])
+        self.assertEqual(self.sandbox_containers(), [])
