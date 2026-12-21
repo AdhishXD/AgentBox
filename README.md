@@ -64,12 +64,15 @@ The container runs unprivileged with external networking disabled, no host
 mounts, and resource limits. The controller removes the container when the
 run ends, including on a wall-clock timeout or Ctrl+C.
 
-Set `require_approval: [shell]` to ask a terminal operator about each
-otherwise-allowed command. Enter `y` to approve. Declines and noninteractive
-runs block the call. File tools requiring approval are blocked. The trace
-records approval decisions, combined stdout and stderr, and the command's
-exit code. Combined output retains at most the first 64 KiB, with a trace
-flag and message when truncated.
+Use `require_approval` to ask a terminal operator before running any listed
+tool. For example, `require_approval: [write_file, shell]` prompts for writes
+and commands. The prompt shows the command or workspace path. For writes, it
+also shows the character count and a preview of the contents. Enter `y` to
+approve. Declines and noninteractive runs block the call.
+
+The trace records approval decisions, combined stdout and stderr, and the
+command's exit code. Combined output retains at most the first 64 KiB, with a
+trace flag and message when truncated.
 
 ## Verify
 

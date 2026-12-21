@@ -121,6 +121,7 @@ class WorkspaceSandbox:
         self.create_attempted = True
         self.docker([
             "create", "--pull=never", "--name", self.name,
+            "--label", "io.agentbox.managed=true",
             "--network", "none", "--read-only", "--cap-drop", "ALL", "--init",
             "--security-opt", "no-new-privileges",
             "--pids-limit", "32", "--memory", "96m", "--cpus", "1", "--log-driver", "none",
@@ -223,12 +224,11 @@ def tool_decision(tool, args, allowed, approvals, shell_commands):
     except ValueError as error:
         return "blocked", str(error), None
     if tool in approvals:
-        reason = "operator approval is required" if tool == "shell" else "no approval channel is available"
-        return "needs_approval", reason, payload
+        return "needs_approval", "operator approval is required", payload
     return "allowed", f"{tool} is allowed by policy", payload
 
 
-def approve_shell(command, remaining_time):
+def approve_tool(tool, args, remaining_time):
     if not (sys.stdin.isatty() and sys.stderr.isatty()):
         return "blocked", "no interactive terminal is available for approval"
 
@@ -237,14 +237,21 @@ def approve_shell(command, remaining_time):
         termios.tcflush(terminal, termios.TCIFLUSH)
     except termios.error:
         return "blocked", "could not prepare the terminal for approval"
-    # Display the literal request escaped so it cannot change the terminal prompt.
-    print(f"Approve shell command {json.dumps(command)}? [y/N] ", file=sys.stderr, flush=True)
+    # Escape task-supplied text before displaying it on the terminal.
+    if tool == "shell":
+        request = f"shell command {json.dumps(args['command'])}"
+    else:
+        request = f"{tool} {json.dumps(args['path'])}"
+        if tool == "write_file":
+            content = args["content"]
+            request += f" ({len(content)} characters, preview {json.dumps(content[:120])})"
+    print(f"Approve {request}? [y/N] ", file=sys.stderr, flush=True)
     readable, _, _ = select.select([terminal], [], [], remaining_time())
     if not readable:
         raise BudgetExceeded("wall-clock time limit reached while waiting for approval")
     if os.read(terminal, 4096).strip().lower() in (b"y", b"yes"):
-        return "allowed", "operator approved the command"
-    return "blocked", "operator declined the command"
+        return "allowed", "operator approved the tool call"
+    return "blocked", "operator declined the tool call"
 
 
 def run(task_path, policy_path):
@@ -277,8 +284,8 @@ def run(task_path, policy_path):
             record("tool_call", call_id=calls, tool=tool, args=args)
             record("policy_decision", call_id=calls, decision=decision, reason=reason)
             active_call = calls
-            if tool == "shell" and decision == "needs_approval":
-                decision, reason = approve_shell(args["command"], sandbox.remaining_time)
+            if decision == "needs_approval":
+                decision, reason = approve_tool(tool, args, sandbox.remaining_time)
                 record("policy_decision", call_id=calls, decision=decision, reason=reason)
             if decision == "allowed":
                 try:

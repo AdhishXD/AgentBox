@@ -155,8 +155,9 @@ class CliFileTest(unittest.TestCase):
             POLICY.replace("require_approval: []", "require_approval: [read_file]"),
         )
         self.assertEqual(trace["status"], "completed", trace)
-        self.assertEqual(trace["steps"][1]["decision"], "needs_approval")
-        self.assertEqual(trace["steps"][2]["result"], "Blocked: no approval channel is available")
+        self.assertEqual([step["decision"] for step in trace["steps"][1:3]],
+                         ["needs_approval", "blocked"])
+        self.assertIn("no interactive terminal", trace["steps"][3]["result"])
 
     def test_blocked_call_consumes_budget(self):
         trace = self.run_task(
@@ -190,7 +191,9 @@ class CliFileTest(unittest.TestCase):
                 ], policy)
                 self.assertEqual(trace["status"], "completed", trace)
                 self.assertEqual(trace["steps"][1]["decision"], decision)
-                self.assertEqual(trace["steps"][5]["result"], "Meeting notes\n")
+                results = [step["result"] for step in trace["steps"] if step["type"] == "tool_result"]
+                self.assertTrue(results[0].startswith("Blocked: "))
+                self.assertEqual(results[1], "Meeting notes\n")
 
     def test_rejected_and_failed_writes_return_errors_and_continue(self):
         trace = self.run_task([

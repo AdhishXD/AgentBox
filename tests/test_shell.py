@@ -85,7 +85,7 @@ class ShellCliTest(unittest.TestCase):
         return trace
 
     @contextmanager
-    def terminal_session(self, args, command):
+    def terminal_session(self, args, prompt_excerpt):
         master, terminal = pty.openpty()
         try:
             with subprocess.Popen(
@@ -100,7 +100,7 @@ class ShellCliTest(unittest.TestCase):
                         ready, _, _ = select.select([master], [], [], remaining)
                         self.assertTrue(ready, prompt)
                         prompt += os.read(master, 1024)
-                    self.assertIn(command.encode("utf-8"), prompt)
+                    self.assertIn(prompt_excerpt.encode("utf-8"), prompt)
                     yield process, master
                 finally:
                     if process.poll() is None:
@@ -142,7 +142,8 @@ class ShellCliTest(unittest.TestCase):
 
     def sandbox_containers(self):
         return subprocess.check_output(
-            ["docker", "ps", "-a", "--filter", "ancestor=agentbox:local", "--format", "{{.Names}}"],
+            ["docker", "ps", "-a", "--filter", "label=io.agentbox.managed=true",
+             "--format", "{{.Names}}"],
             text=True, timeout=5,
         ).splitlines()
 
@@ -206,6 +207,47 @@ class ShellCliTest(unittest.TestCase):
                 else:
                     self.assertIn("operator declined", result["result"])
                 self.assertEqual(self.sandbox_containers(), [])
+
+    def test_terminal_approval_for_read_file(self):
+        policy = POLICY.replace("allowed: [shell]", "allowed: [read_file]")
+        policy = policy.replace("require_approval: []", "require_approval: [read_file]")
+        args, out = self.prepare_task(self.directory, {
+            "workspace_files": {"notes.txt": "Original notes\n"},
+            "script": [{"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}}],
+        }, policy)
+        with self.terminal_session(args, 'Approve read_file "notes.txt"') as (process, terminal):
+            os.write(terminal, b"y\n")
+            self.assertEqual(process.wait(timeout=10), 0)
+        trace = json.loads(out.read_text(encoding="utf-8"))
+        decisions = [step["decision"] for step in steps_of_type(trace, "policy_decision")]
+        self.assertEqual(decisions, ["needs_approval", "allowed"])
+        self.assertEqual(steps_of_type(trace, "tool_result")[0]["result"], "Original notes\n")
+
+    def test_terminal_approval_and_decline_for_write_file(self):
+        policy = POLICY.replace("allowed: [shell]", "allowed: [read_file, write_file]")
+        policy = policy.replace("require_approval: []", "require_approval: [write_file]")
+        for reply, decision, expected in (
+            (b"y\n", "allowed", "Updated notes"),
+            (b"n\n", "blocked", "Original notes"),
+        ):
+            with self.subTest(decision=decision):
+                args, out = self.prepare_task(self.directory, {
+                    "workspace_files": {"notes.txt": "Original notes"},
+                    "script": [
+                        {"tool_call": {"name": "write_file", "args": {
+                            "path": "notes.txt", "content": "Updated notes",
+                        }}},
+                        {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}},
+                    ],
+                }, policy)
+                prompt = 'Approve write_file "notes.txt" (13 characters, preview "Updated notes")'
+                with self.terminal_session(args, prompt) as (process, terminal):
+                    os.write(terminal, reply)
+                    self.assertEqual(process.wait(timeout=10), 0)
+                trace = json.loads(out.read_text(encoding="utf-8"))
+                decisions = [step["decision"] for step in steps_of_type(trace, "policy_decision")]
+                self.assertEqual(decisions, ["needs_approval", decision, "allowed"])
+                self.assertEqual(steps_of_type(trace, "tool_result")[-1]["result"], expected)
 
     def test_shell_deadline_cleans_up_container(self):
         policy = POLICY.replace("max_seconds: 20", "max_seconds: 4")
