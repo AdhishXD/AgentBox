@@ -113,14 +113,14 @@ class ShellCliTest(unittest.TestCase):
             os.close(master)
             os.close(terminal)
 
-    def run_with_terminal(self, reply, inspect_container=False, interrupt=False, policy=APPROVAL_POLICY):
+    def run_with_terminal(self, reply, inspect_container=False, stop_signal=None, policy=APPROVAL_POLICY):
         command = "cat 'notes one.txt'"
         args, out = self.prepare_run([command], policy)
         with self.terminal_session(args, command) as (process, terminal):
             if inspect_container:
                 self.check_container_config()
-            if interrupt:
-                process.send_signal(signal.SIGINT)
+            if stop_signal is not None:
+                process.send_signal(stop_signal)
             elif reply is not None:
                 os.write(terminal, reply)
             self.assertEqual(process.wait(timeout=10), 1 if reply is None else 0)
@@ -261,9 +261,47 @@ class ShellCliTest(unittest.TestCase):
         self.assertEqual(self.sandbox_containers(), [])
 
     def test_interrupt_during_approval_cleans_up_container(self):
-        trace = self.run_with_terminal(None, interrupt=True)
+        for stop_signal in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(stop_signal=stop_signal):
+                trace = self.run_with_terminal(None, stop_signal=stop_signal)
+                self.assertEqual(trace["status"], "stopped", trace)
+                self.assertIn("operator interrupted", trace["steps"][-1]["result"])
+                self.assertEqual(self.sandbox_containers(), [])
+
+    def test_sigterm_during_shell_execution_cleans_up_container(self):
+        command = (
+            "python3 -c 'import time; from pathlib import Path; "
+            'Path("running").touch(); time.sleep(30)\''
+        )
+        args, out = self.prepare_run([command], POLICY)
+        with subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and process.poll() is None:
+                    containers = self.sandbox_containers()
+                    if len(containers) == 1:
+                        marker = subprocess.run(
+                            ["docker", "exec", containers[0], "/usr/bin/test", "-f", "/workspace/running"],
+                            capture_output=True, timeout=5,
+                        )
+                        if marker.returncode == 0:
+                            process.terminate()
+                            break
+                    time.sleep(0.05)
+                else:
+                    self.fail("shell command did not start")
+                self.assertEqual(process.wait(timeout=10), 1)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+        trace = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(trace["status"], "stopped", trace)
-        self.assertIn("operator interrupted", trace["steps"][-1]["result"])
+        self.assertEqual(steps_of_type(trace, "tool_result")[0]["result"],
+                         "Error: operator interrupted the run")
         self.assertEqual(self.sandbox_containers(), [])
 
     def test_approval_deadline_cleans_up_container(self):

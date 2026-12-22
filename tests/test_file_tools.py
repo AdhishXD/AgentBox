@@ -102,11 +102,13 @@ class CliFileTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
-    def run_task(self, script, policy=POLICY):
+    def run_task(self, script, policy=POLICY, workspace_files=None):
         task = self.root / "task.json"
         task.write_text(json.dumps({
             "task": "Work with workspace notes",
-            "workspace_files": {"notes.txt": "Meeting notes\n"},
+            "workspace_files": (
+                {"notes.txt": "Meeting notes\n"} if workspace_files is None else workspace_files
+            ),
             "script": script + [{"text": "Script continued."}],
         }), encoding="utf-8")
         policy_file = self.root / "policy.yaml"
@@ -168,6 +170,33 @@ class CliFileTest(unittest.TestCase):
         self.assertEqual([step["type"] for step in trace["steps"]],
                          ["tool_call", "policy_decision", "tool_result"])
         self.assertEqual(trace["steps"][1]["decision"], "blocked")
+
+    def test_call_budget_boundaries(self):
+        for cap, script, status, call_count in (
+            (0, [], "completed", 0),
+            (0, [read_turn("notes.txt")], "budget_exceeded", 0),
+            (1, [read_turn("notes.txt")], "completed", 1),
+            (1, [read_turn("notes.txt")] * 2, "budget_exceeded", 1),
+        ):
+            with self.subTest(cap=cap, turns=len(script)):
+                policy = POLICY.replace("max_tool_calls: 20", f"max_tool_calls: {cap}")
+                policy = policy.replace("max_seconds: 30", "max_seconds: 100000000000000000000")
+                trace = self.run_task(script, policy)
+                self.assertEqual(trace["status"], status, trace)
+                self.assertEqual(sum(step["type"] == "tool_call" for step in trace["steps"]),
+                                 call_count)
+
+    def test_full_workspace_preserves_file_after_failed_write(self):
+        # Leave room for the original file across common Linux page sizes.
+        files = {"notes.txt": "Original", "filler.txt": "x" * (16 * 1024 * 1024 - 64 * 1024)}
+        trace = self.run_task(
+            [write_turn("notes.txt", "x" * (128 * 1024)), read_turn("notes.txt")],
+            WRITE_POLICY, workspace_files=files,
+        )
+        self.assertEqual(trace["status"], "completed", trace)
+        results = [step["result"] for step in trace["steps"] if step["type"] == "tool_result"]
+        self.assertIn("No space left", results[0])
+        self.assertEqual(results[1], "Original")
 
     def test_write_creates_nested_file_and_overwrites_it(self):
         path = "nested/summary.txt"

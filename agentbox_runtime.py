@@ -1,9 +1,12 @@
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import select
 import selectors
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +23,7 @@ from shell_command import command_argv
 IMAGE = "agentbox:local"
 WORKER = ["/usr/local/bin/python3", "-I", "/opt/agentbox/worker.py"]
 MAX_SHELL_OUTPUT_BYTES = 64 * 1024
+WAIT_SLICE_SECONDS = 3600  # Keep individual OS wait calls within their timer range.
 TOOL_ARGUMENTS = {
     "read_file": {"path"},
     "write_file": {"path", "content"},
@@ -27,8 +31,44 @@ TOOL_ARGUMENTS = {
 }
 
 
+def unique_task_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate task field {key!r}")
+        result[key] = value
+    return result
+
+
+def finite_task_number(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("task numbers must be finite")
+    return number
+
+
+class PolicyLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        keys = set()
+        for key, _ in node.value:
+            if key.tag == "tag:yaml.org,2002:merge":
+                continue
+            name = self.construct_object(key, deep=deep)
+            if not isinstance(name, str):
+                raise ValueError("policy mapping keys must be strings")
+            if name in keys:
+                raise ValueError(f"duplicate policy field {name!r}")
+            keys.add(name)
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_task(path):
-    task = json.loads(path.read_text(encoding="utf-8"))
+    task = json.loads(
+        path.read_text(encoding="utf-8"),
+        object_pairs_hook=unique_task_object,
+        parse_float=finite_task_number,
+        parse_constant=finite_task_number,
+    )
     if not isinstance(task, dict):
         raise ValueError("task must be a JSON object")
     files = task.get("workspace_files", {})
@@ -52,7 +92,7 @@ def load_task(path):
 
 
 def load_policy(path):
-    policy = yaml.safe_load(path.read_text(encoding="utf-8"))
+    policy = yaml.load(path.read_text(encoding="utf-8"), Loader=PolicyLoader)
     if not isinstance(policy, dict):
         raise ValueError("policy must be a YAML mapping")
     tools = policy.get("tools")
@@ -93,6 +133,7 @@ class WorkspaceSandbox:
         self.name = f"agentbox-{uuid.uuid4().hex}"
         self.deadline = deadline
         self.create_attempted = False
+        self.create_interrupted = False
 
     def remaining_time(self):
         remaining = self.deadline - time.monotonic()
@@ -100,34 +141,56 @@ class WorkspaceSandbox:
             raise BudgetExceeded("wall-clock time limit reached")
         return remaining
 
+    def wait_interval(self):
+        return min(self.remaining_time(), WAIT_SLICE_SECONDS)
+
+    def wait_for_process(self, wait):
+        while True:
+            try:
+                return wait(timeout=self.wait_interval())
+            except subprocess.TimeoutExpired:
+                continue
+
     def docker(self, args, payload=None):
+        self.remaining_time()
         try:
-            process = subprocess.run(
-                ["docker", *args],
-                input=payload,
-                capture_output=True,
-                encoding="utf-8",
-                timeout=self.remaining_time(),
-            )
-        except subprocess.TimeoutExpired as error:
-            raise BudgetExceeded("wall-clock time limit reached") from error
+            with subprocess.Popen(
+                ["docker", *args], start_new_session=True, encoding="utf-8", errors="replace",
+                stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as process:
+                try:
+                    try:
+                        stdout, stderr = process.communicate(input=payload, timeout=self.wait_interval())
+                    except subprocess.TimeoutExpired:
+                        stdout, stderr = self.wait_for_process(process.communicate)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
         except OSError as error:
             raise SandboxError(f"could not run Docker: {error}") from error
         if process.returncode:
-            raise SandboxError(process.stderr.strip() or "Docker command failed")
-        return process.stdout
+            raise SandboxError(stderr.strip() or "Docker command failed")
+        return stdout
 
     def start(self, files):
+        self.remaining_time()
+        if shutil.which("docker") is None:
+            raise SandboxError("Docker executable was not found on PATH")
         self.create_attempted = True
-        self.docker([
-            "create", "--pull=never", "--name", self.name,
-            "--label", "io.agentbox.managed=true",
-            "--network", "none", "--read-only", "--cap-drop", "ALL", "--init",
-            "--security-opt", "no-new-privileges",
-            "--pids-limit", "32", "--memory", "96m", "--cpus", "1", "--log-driver", "none",
-            "--tmpfs", "/workspace:rw,nosuid,nodev,noexec,size=16m,uid=65532,gid=65532,mode=0700",
-            IMAGE,
-        ])
+        try:
+            self.docker([
+                "create", "--pull=never", "--name", self.name,
+                "--label", "io.agentbox.managed=true",
+                "--network", "none", "--read-only", "--cap-drop", "ALL", "--init",
+                "--security-opt", "no-new-privileges",
+                "--pids-limit", "32", "--memory", "96m", "--cpus", "1", "--log-driver", "none",
+                "--tmpfs", "/workspace:rw,nosuid,nodev,noexec,size=16m,uid=65532,gid=65532,mode=0700",
+                IMAGE,
+            ])
+        except (BudgetExceeded, KeyboardInterrupt):
+            self.create_interrupted = True
+            raise
         self.docker(["start", self.name])
         self.worker("seed", files)
 
@@ -157,26 +220,25 @@ class WorkspaceSandbox:
         truncated = False
         try:
             with subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                start_new_session=True,
             ) as process:
                 try:
                     with selectors.DefaultSelector() as selector:
                         selector.register(process.stdout, selectors.EVENT_READ)
-                        while selector.select(timeout=self.remaining_time()):
+                        while True:
+                            if not selector.select(timeout=self.wait_interval()):
+                                continue
                             chunk = os.read(process.stdout.fileno(), 8192)
                             if not chunk:
                                 break
                             space = MAX_SHELL_OUTPUT_BYTES - len(captured)
                             captured.extend(chunk[:space])
                             truncated |= len(chunk) > space
-                        else:
-                            raise BudgetExceeded("wall-clock time limit reached")
-                    exit_code = process.wait(timeout=self.remaining_time())
+                    exit_code = self.wait_for_process(process.wait)
                 finally:
                     if process.poll() is None:
                         process.kill()
-        except subprocess.TimeoutExpired as error:
-            raise BudgetExceeded("wall-clock time limit reached") from error
         except OSError as error:
             raise SandboxError(f"could not run sandbox command: {error}") from error
 
@@ -190,17 +252,24 @@ class WorkspaceSandbox:
     def close(self):
         if not self.create_attempted:
             return
-        try:
-            process = subprocess.run(
-                ["docker", "rm", "--force", self.name],
-                capture_output=True,
-                encoding="utf-8",
-                timeout=8,
-            )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise SandboxError(f"container cleanup failed: {error}") from error
-        if process.returncode and "No such container:" not in process.stderr:
-            raise SandboxError(f"container cleanup failed: {process.stderr.strip()}")
+        deadline = time.monotonic() + 8
+        # The daemon can finish creating a container after its CLI was stopped.
+        delays = (0, 0.15, 0.35) if self.create_interrupted else (0,)
+        for delay in delays:
+            time.sleep(delay)
+            try:
+                process = subprocess.run(
+                    ["docker", "rm", "--force", self.name],
+                    stdin=subprocess.DEVNULL, capture_output=True,
+                    encoding="utf-8", errors="replace", start_new_session=True,
+                    timeout=max(deadline - time.monotonic(), 0.001),
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise SandboxError(f"container cleanup failed: {error}") from error
+            if not process.returncode:
+                return
+            if "No such container:" not in process.stderr:
+                raise SandboxError(f"container cleanup failed: {process.stderr.strip()}")
 
 
 def tool_decision(tool, args, allowed, approvals, shell_commands):
@@ -246,9 +315,11 @@ def approve_tool(tool, args, remaining_time):
             content = args["content"]
             request += f" ({len(content)} characters, preview {json.dumps(content[:120])})"
     print(f"Approve {request}? [y/N] ", file=sys.stderr, flush=True)
-    readable, _, _ = select.select([terminal], [], [], remaining_time())
-    if not readable:
-        raise BudgetExceeded("wall-clock time limit reached while waiting for approval")
+    try:
+        while not select.select([terminal], [], [], min(remaining_time(), WAIT_SLICE_SECONDS))[0]:
+            pass
+    except BudgetExceeded as error:
+        raise BudgetExceeded("wall-clock time limit reached while waiting for approval") from error
     if os.read(terminal, 4096).strip().lower() in (b"y", b"yes"):
         return "allowed", "operator approved the tool call"
     return "blocked", "operator declined the tool call"
@@ -304,6 +375,8 @@ def run(task_path, policy_path):
         trace.update(status="budget_exceeded", reason=str(error))
     except KeyboardInterrupt:
         trace.update(status="stopped", reason="operator interrupted the run")
+    except RecursionError:
+        trace.update(status="error", reason="task or policy is nested too deeply")
     except (OSError, ValueError, SandboxError, yaml.YAMLError) as error:
         trace.update(status="error", reason=str(error))
     finally:
@@ -312,7 +385,11 @@ def run(task_path, policy_path):
             record("tool_result", call_id=active_call, result=f"Error: {reason}")
         if sandbox is not None:
             try:
-                sandbox.close()
+                try:
+                    sandbox.close()
+                except KeyboardInterrupt:
+                    trace.update(status="stopped", reason="operator interrupted the run")
+                    sandbox.close()
             except SandboxError as error:
                 trace["cleanup_error"] = str(error)
                 if trace["status"] == "completed":
@@ -320,18 +397,31 @@ def run(task_path, policy_path):
     return trace
 
 
-def write_trace(path, trace):
+def run_to_trace(task, policy, path):
+    if path.resolve() in (task.resolve(), policy.resolve()):
+        raise OSError("trace output must differ from the task and policy files")
+    if path.exists() and not path.is_file():
+        raise OSError("trace output must be a regular file")
     with tempfile.NamedTemporaryFile(
         dir=path.parent, encoding="utf-8", mode="w", delete=False
     ) as output:
         temporary_path = Path(output.name)
         try:
-            json.dump(trace, output, indent=2)
+            trace = run(task, policy)
+            json.dump(trace, output, indent=2, allow_nan=False)
             output.write("\n")
             output.close()
             temporary_path.replace(path)
+            return trace
         finally:
             temporary_path.unlink(missing_ok=True)
+
+
+def interrupt_run(_signum, _frame):
+    # Give the controller time to save the trace and remove its own container.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise KeyboardInterrupt
 
 
 def main():
@@ -342,12 +432,16 @@ def main():
     run_command.add_argument("--policy", type=Path, required=True)
     run_command.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    trace = run(args.task, args.policy)
+    interrupt_handler = signal.signal(signal.SIGINT, interrupt_run)
+    terminate_handler = signal.signal(signal.SIGTERM, interrupt_run)
     try:
-        write_trace(args.out, trace)
-    except OSError as error:
+        trace = run_to_trace(args.task, args.policy, args.out)
+    except (OSError, RuntimeError) as error:
         print(f"agentbox: could not write trace: {error}", file=sys.stderr)
         return 1
+    finally:
+        signal.signal(signal.SIGINT, interrupt_handler)
+        signal.signal(signal.SIGTERM, terminate_handler)
     if trace["status"] != "completed":
         reason = trace.get("reason") or trace.get("cleanup_error")
         print(f"agentbox: {trace['status']}: {reason}", file=sys.stderr)

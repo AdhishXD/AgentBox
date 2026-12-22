@@ -62,7 +62,9 @@ as `python3` grants code execution with access to the container's workspace,
 including file operations and child processes. Treat that grant accordingly.
 The container runs unprivileged with external networking disabled, no host
 mounts, and resource limits. The controller removes the container when the
-run ends, including on a wall-clock timeout or Ctrl+C.
+run ends, including on a wall-clock timeout, Ctrl+C, or a normal termination
+signal. Use a separate file for the trace output so the task and policy
+remain available for later runs.
 
 Use `require_approval` to ask a terminal operator before running any listed
 tool. For example, `require_approval: [write_file, shell]` prompts for writes
@@ -76,9 +78,9 @@ trace flag and message when truncated.
 
 ## Verify
 
-Run `python3 -m unittest discover -s tests -v` for worker and parser tests. After setup,
-run `AGENTBOX_TEST_DOCKER=1 .venv/bin/python3 -m unittest discover -s tests -v`
-to include the CLI integration tests against Docker.
+After setup, run `.venv/bin/python3 -m unittest discover -s tests -v` for unit
+tests. Set `AGENTBOX_TEST_DOCKER=1` to include the CLI integration tests
+against Docker.
 
 To run several agents at once, start `./agentbox run` separately for each task
 and assign each run a different `--out` path. Each invocation creates its own
