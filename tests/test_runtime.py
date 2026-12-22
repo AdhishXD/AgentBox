@@ -34,6 +34,7 @@ class RuntimeTest(unittest.TestCase):
             ('{"script": [], "script": []}', "duplicate task field"),
             ('{"script": [], "value": NaN}', "numbers must be finite"),
             ('{"script": [], "value": 1e1000}', "numbers must be finite"),
+            ('{"script": [], "value":' + "[" * 128 + "]" * 128 + "}", "nested too deeply"),
             ("[" * 1200 + "]" * 1200, "nested too deeply"),
         ):
             with self.subTest(reason=reason), patch.object(runtime, "WorkspaceSandbox") as sandbox:

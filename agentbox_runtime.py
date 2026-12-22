@@ -23,6 +23,7 @@ from shell_command import command_argv
 IMAGE = "agentbox:local"
 WORKER = ["/usr/local/bin/python3", "-I", "/opt/agentbox/worker.py"]
 MAX_SHELL_OUTPUT_BYTES = 64 * 1024
+MAX_TASK_DEPTH = 128  # Keep input that will be copied into traces safe to serialize.
 WAIT_SLICE_SECONDS = 3600  # Keep individual OS wait calls within their timer range.
 TOOL_ARGUMENTS = {
     "read_file": {"path"},
@@ -47,6 +48,18 @@ def finite_task_number(value):
     return number
 
 
+def validate_task_depth(task):
+    pending = [(task, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if depth > MAX_TASK_DEPTH:
+            raise ValueError("task is nested too deeply")
+        if isinstance(value, dict):
+            pending.extend((child, depth + 1) for child in value.values())
+        elif isinstance(value, list):
+            pending.extend((child, depth + 1) for child in value)
+
+
 class PolicyLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
         keys = set()
@@ -69,6 +82,7 @@ def load_task(path):
         parse_float=finite_task_number,
         parse_constant=finite_task_number,
     )
+    validate_task_depth(task)
     if not isinstance(task, dict):
         raise ValueError("task must be a JSON object")
     files = task.get("workspace_files", {})

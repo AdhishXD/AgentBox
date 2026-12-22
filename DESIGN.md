@@ -52,7 +52,8 @@ and noninteractive sessions block the request. The trace distinguishes an
 approval request from the operator's decision.
 
 The controller opens a temporary output file before running tools and
-rejects an output path that points at an input file. It attempts container
+rejects an output path that points at an input file. Task JSON is limited to
+128 nesting levels so it can be safely copied into the trace. It attempts container
 cleanup on completion, timeout, Ctrl+C, and a normal termination signal.
 Shell output is capped at 64 KiB in the trace. Truncation is recorded.
 
