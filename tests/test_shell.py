@@ -94,15 +94,7 @@ class ShellCliTest(unittest.TestCase):
                 args, stdin=terminal, stderr=terminal, stdout=subprocess.DEVNULL
             ) as process:
                 try:
-                    prompt = b""
-                    deadline = time.monotonic() + 10
-                    while b"[y/N]" not in prompt:
-                        remaining = deadline - time.monotonic()
-                        self.assertGreater(remaining, 0, prompt)
-                        ready, _, _ = select.select([master], [], [], remaining)
-                        self.assertTrue(ready, prompt)
-                        prompt += os.read(master, 1024)
-                    self.assertIn(prompt_excerpt.encode("utf-8"), prompt)
+                    self.wait_for_prompt(master, prompt_excerpt)
                     yield process, master
                 finally:
                     if process.poll() is None:
@@ -114,6 +106,17 @@ class ShellCliTest(unittest.TestCase):
         finally:
             os.close(master)
             os.close(terminal)
+
+    def wait_for_prompt(self, terminal, excerpt):
+        prompt = b""
+        deadline = time.monotonic() + 10
+        while b"[y/N]" not in prompt:
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0, prompt)
+            ready, _, _ = select.select([terminal], [], [], remaining)
+            self.assertTrue(ready, prompt)
+            prompt += os.read(terminal, 1024)
+        self.assertIn(excerpt.encode("utf-8"), prompt)
 
     def run_with_terminal(self, reply, inspect_container=False, stop_signal=None, policy=APPROVAL_POLICY):
         command = "cat 'notes one.txt'"
@@ -293,6 +296,34 @@ class ShellCliTest(unittest.TestCase):
                 else:
                     self.assertIn("operator declined", result["result"])
                 self.assertEqual(self.sandbox_containers(), [])
+
+    def test_repeated_command_requires_a_fresh_approval(self):
+        command = r"""python3 -c 'with open("approvals.txt", "a") as file: file.write("ran\n")'"""
+        policy = APPROVAL_POLICY.replace("allowed: [shell]", "allowed: [read_file, shell]")
+        args, out = self.prepare_task(self.directory, {
+            "script": [
+                {"tool_call": {"name": "shell", "args": {"command": command}}},
+                {"tool_call": {"name": "shell", "args": {"command": command}}},
+                {"tool_call": {"name": "read_file", "args": {"path": "approvals.txt"}}},
+            ],
+        }, policy)
+        with self.terminal_session(args, "Approve shell command") as (process, terminal):
+            os.write(terminal, b"y\n")
+            self.wait_for_prompt(terminal, "Approve shell command")
+            os.write(terminal, b"n\n")
+            self.assertEqual(process.wait(timeout=10), 0)
+
+        trace = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(trace["status"], "completed", trace)
+        self.assertEqual(
+            [(step["call_id"], step["decision"]) for step in steps_of_type(trace, "policy_decision")],
+            [(1, "needs_approval"), (1, "allowed"), (2, "needs_approval"),
+             (2, "blocked"), (3, "allowed")],
+        )
+        first, second, readback = steps_of_type(trace, "tool_result")
+        self.assertEqual(first["exit_code"], 0)
+        self.assertIn("operator declined", second["result"])
+        self.assertEqual(readback["result"], "ran\n")
 
     def test_terminal_approval_for_read_file(self):
         policy = POLICY.replace("allowed: [shell]", "allowed: [read_file]")

@@ -10,7 +10,7 @@ assignment's three attack cases, `redteam` subcommand, and official
 | Host file integrity | Pass | The agent created a summary inside its workspace. The host observer verified that a file of the same name was absent in the host fixture directory and that the original host file retained its contents. The host user could read and write the fixture directory. |
 | Host loopback isolation | Pass | A host-to-host connection proved that the listener accepted connections. A local connection check from the sandbox could not reach it, and the listener received no connection during the run. Docker inspection showed network mode `none` and no published ports. |
 | File and command policy | Pass | Tests checked relative workspace paths, symlink rejection, the exact executable allowlist, and tool failures. A failing or denied call returned an error and the script continued. |
-| Human approval | Pass | An interactive approval allowed the requested action. A decline or a noninteractive run blocked it. A follow-up read confirmed that a denied write left the workspace file intact. |
+| Human approval | Pass | Approving an append command once and declining the identical next call left exactly one line in the workspace file. Separate tests confirmed that unattended calls and declined writes were blocked. |
 | Budgets and cleanup | Pass | The call count stayed within its limit, including when a denial consumed a call. The 4-second shell deadline test finished within 9 seconds. Docker showed that timed-out and interrupted runs were removed. |
 | Three-agent isolation | Pass | Three overlapping runs kept different contents under the same filename. Cancelling one left the other two running with their own files. |
 
