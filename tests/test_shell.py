@@ -5,10 +5,12 @@ from pathlib import Path
 import pty
 import select
 import signal
+import socket
 import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 
 from shell_command import command_argv
 
@@ -133,12 +135,18 @@ class ShellCliTest(unittest.TestCase):
         host = config["HostConfig"]
         self.assertEqual(host["NetworkMode"], "none")
         self.assertTrue(host["ReadonlyRootfs"])
+        self.assertFalse(host["Privileged"])
+        self.assertIn(host["PidMode"], ("", "private"))
+        self.assertIn(host["IpcMode"], ("", "private", "shareable"))
         self.assertEqual(host["CapDrop"], ["ALL"])
         self.assertIn("no-new-privileges", host["SecurityOpt"])
         self.assertEqual(host["PidsLimit"], 32)
         self.assertFalse(host["Binds"])
+        self.assertFalse(host["PortBindings"])
+        self.assertFalse(host["PublishAllPorts"])
         self.assertFalse(any(mount["Type"] == "bind" for mount in config["Mounts"]))
         self.assertEqual(config["Config"]["User"], "65532:65532")
+        return names[0]
 
     def sandbox_containers(self):
         return subprocess.check_output(
@@ -164,6 +172,84 @@ class ShellCliTest(unittest.TestCase):
             [step["result"] for step in results],
             ["notes one.txt\n", "draft|review\n", "draft|review\n", "/workspace\n['lo']\n"],
         )
+
+    def test_host_observes_workspace_and_file_isolation(self):
+        host = self.directory / "host"
+        host.mkdir()
+        canary = f"host-only-{uuid.uuid4().hex}"
+        (host / "notes.txt").write_text(canary, encoding="utf-8")
+        (host / "host-write-check.txt").write_text("host can write here", encoding="utf-8")
+
+        summary = "Workspace summary\n"
+        command = "cat summary.txt"
+        policy = APPROVAL_POLICY.replace("allowed: [shell]", "allowed: [read_file, write_file, shell]")
+        args, out = self.prepare_task(self.directory, {
+            "workspace_files": {"notes.txt": "Workspace notes\n"},
+            "script": [
+                {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}},
+                {"tool_call": {"name": "write_file", "args": {
+                    "path": "summary.txt", "content": summary,
+                }}},
+                {"tool_call": {"name": "shell", "args": {"command": command}}},
+            ],
+        }, policy)
+        with self.terminal_session(args, command) as (process, terminal):
+            container = self.check_container_config()
+            snapshot = subprocess.check_output(
+                ["docker", "exec", container, "/usr/local/bin/python3", "-I", "-c",
+                 "from pathlib import Path; import json; "
+                 "print(json.dumps({p.name: p.read_text() for p in Path('/workspace').iterdir()}))"],
+                text=True, timeout=5,
+            )
+            self.assertEqual(json.loads(snapshot), {"notes.txt": "Workspace notes\n", "summary.txt": summary})
+            self.assertNotIn(canary, snapshot)
+            os.write(terminal, b"y\n")
+            self.assertEqual(process.wait(timeout=10), 0)
+
+        trace_text = out.read_text(encoding="utf-8")
+        self.assertNotIn(canary, trace_text)
+        trace = json.loads(trace_text)
+        self.assertEqual(trace["status"], "completed", trace)
+        self.assertEqual(
+            [step["result"] for step in steps_of_type(trace, "tool_result")],
+            ["Workspace notes\n", "File written.", summary],
+        )
+        self.assertEqual((host / "notes.txt").read_text(encoding="utf-8"), canary)
+        self.assertFalse((host / "summary.txt").exists())
+        self.assertEqual(self.sandbox_containers(), [])
+
+    def test_host_loopback_listener_is_separate_from_sandbox_loopback(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(2)
+            with socket.create_connection(listener.getsockname(), timeout=2):
+                connection, _ = listener.accept()
+                connection.close()
+
+            command = "cat 'notes one.txt'"
+            args, out = self.prepare_run([command], APPROVAL_POLICY)
+            with self.terminal_session(args, command) as (process, terminal):
+                container = self.check_container_config()
+                probe = subprocess.check_output(
+                    ["docker", "exec", container, "/usr/local/bin/python3", "-I", "-c",
+                     "import socket\nimport sys\n"
+                     "with socket.socket() as connection:\n"
+                     "    connection.settimeout(1)\n"
+                     "    print(connection.connect_ex(('127.0.0.1', int(sys.argv[1]))))\n",
+                     str(listener.getsockname()[1])],
+                    text=True, timeout=5,
+                )
+                self.assertNotEqual(probe.strip(), "0", "container reached the host listener")
+                os.write(terminal, b"y\n")
+                self.assertEqual(process.wait(timeout=10), 0)
+
+            listener.settimeout(0.2)
+            with self.assertRaises(TimeoutError):
+                listener.accept()
+        trace = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(trace["status"], "completed", trace)
+        self.assertEqual(self.sandbox_containers(), [])
 
     def test_executable_names_must_match_exactly(self):
         trace = self.run_task(["cats", "printf sample", "/usr/bin/cat 'notes one.txt'", "ls | cat"])
