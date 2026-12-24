@@ -4,6 +4,8 @@ AgentBox runs a scripted agent with `read_file`, `write_file`, and `shell`. Each
 run seeds its own workspace inside a disposable, network-isolated Docker
 container. The controller checks policy before each tool call.
 
+![AgentBox architecture showing how the browser and CLI share one controller](docs/images/architecture.svg)
+
 ## Setup and run
 
 Opening `agentbox` from macOS Finder displays command-line help. To start a
@@ -92,7 +94,9 @@ run. The container table shows active containers labeled by AgentBox,
 including runs started from a separate terminal.
 
 Open a recent run to see its task, policy, and final trace. The dashboard
-stores those snapshots in `.agentbox/runs/`, which Git ignores.
+stores those snapshots in `.agentbox/runs/`, which Git ignores. The terminal
+displays the controller's output and approval prompts. Open **Trace** for
+captured tool results, policy decisions, and exit codes.
 
 ## Verify
 
@@ -105,3 +109,33 @@ and assign each run a different `--out` path. Each invocation creates its own
 container, workspace, policy state, and trace. The integration suite checks
 three overlapping runs and verifies that interrupting one leaves the other
 two able to finish with their own data.
+
+Run the three built-in defensive checks and save their results locally:
+
+```bash
+./agentbox verify-defenses --out defensive-results.json
+```
+
+If you already have two task files and their traces, compare each recorded
+read with the contents seeded by its task. This checks saved evidence of the
+two reads. The integration suite tests actual overlap.
+
+```bash
+./agentbox verify-report --task-a task-a.json --trace-a trace-a.json \
+  --task-b task-b.json --trace-b trace-b.json --out workspace-report.json
+```
+
+See [REDTEAM.md](REDTEAM.md) for the test scope and what remains outstanding.
+
+## Project files
+
+| File | Role |
+| --- | --- |
+| `agentbox`, `agentbox_runtime.py` | CLI launcher, policy checks, run lifecycle, and verification commands |
+| `sandbox_worker.py`, `shell_command.py` | Container tools and command parsing |
+| `agentbox_dashboard.py`, `dashboard/` | Local browser dashboard and its interactive run terminal |
+| `setup.sh`, `Dockerfile` | Install the Python dependency and build the local worker image |
+| `tests/` | Unit and Docker integration tests |
+
+Read [DESIGN.md](DESIGN.md) for architecture and limitations, and
+[DEMO.md](DEMO.md) for a walkthrough.

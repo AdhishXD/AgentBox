@@ -1,5 +1,7 @@
 ## Architecture
 
+![AgentBox architecture showing the browser, CLI controller, Docker worker, and host-side files](docs/images/architecture.svg)
+
 `./agentbox run` starts a Python controller on the host. It validates the
 task JSON and policy YAML, prepares a trace output file, and creates a Docker
 container for the run. A trusted worker seeds the starting files inside the
@@ -9,9 +11,23 @@ worker image once. The runtime uses that local image with automatic pulls disabl
 The controller reads the task's script one turn at a time. It records text
 turns and sends tool requests through the policy gate. An allowed request goes
 to the worker. File requests and responses use JSON. Shell commands return
-combined standard output and error with an exit code. The
-controller records the decisions and the result under the same call ID. It saves
+combined standard output and error with an exit code. The controller records
+the decisions and the result under the same call ID. It saves
 the final trace by atomically replacing the requested output file.
+
+`./agentbox ui` serves the dashboard at `127.0.0.1:8765` by default.
+`agentbox_dashboard.py` lists running containers with AgentBox's Docker label
+and launches the same CLI controller through a pseudo-terminal. The browser
+displays that terminal's output and sends approvals or a stop request to the
+selected dashboard run. Each run saves a task snapshot, policy snapshot, and
+final trace under `.agentbox/runs/<id>/`. The terminal transcript lives in
+server memory. The dashboard accepts actions from its own browser origin and
+is intended for the local operator.
+
+`verify-defenses` runs three built-in regressions for per-call approval,
+workspace separation, and the wall-clock deadline. `verify-report` compares
+the read results in two saved traces with their respective tasks. It reports
+what the traces show and cannot establish whether the runs overlapped.
 
 Today the script advances in order regardless of the result. A future model
 adapter could take the task, prior turns, and the last tool result and supply
@@ -48,8 +64,10 @@ The controller stops before accepting a request beyond the call limit. A
 monotonic clock measures elapsed time from the start of the run, including
 Docker startup, approval waits, and execution. An approval gate displays the
 request to an interactive operator. It requires an explicit yes, and declines
-and noninteractive sessions block the request. The trace distinguishes an
-approval request from the operator's decision.
+and noninteractive sessions block the request. A new call needs its own
+approval even when its command is identical. The dashboard ties a reply to
+the currently displayed prompt and rejects a stale reply. The trace
+distinguishes the approval request from the operator's decision.
 
 The controller opens a temporary output file before running tools and
 rejects an output path that points at an input file. Task JSON is limited to
@@ -71,6 +89,10 @@ Shell output is capped at 64 KiB in the trace. Truncation is recorded.
 - Traces include task-supplied arguments and outputs, which can contain
   sensitive workspace data. Task parsing and trace accumulation run on the
   host and can use substantial memory with very large inputs or budgets.
+- The dashboard trusts the local operator and processes on the same host.
+  Its loopback address and browser-origin checks limit remote browser access.
+  The dashboard retains run snapshots on disk, and completed terminal
+  output can disappear when the server restarts. The saved trace persists.
 
 ## What I would do next
 

@@ -16,6 +16,14 @@ The tasks and policies are part of the tests, so the checks work from a clean
 clone. The full suite also covers a host-only file, a host loopback listener,
 and three simultaneous agents.
 
+![The same command is requested twice. The first call is approved and writes one line. The second call asks again and is declined.](docs/images/approval-flow.svg)
+
+The latest dashboard and CLI verification included all 40 tests on Docker
+Desktop. A separate local dashboard smoke check exercised live container
+status, saved documents, fresh approval prompts, stale replies, and stopping
+a run. The 38-test defensive baseline was also verified offline on Ubuntu
+24.04.
+
 ## What got through
 
 The declined command produced no second write. Each run returned its own
@@ -43,6 +51,11 @@ arguments. A workspace file can contain untrusted text. A future model can
 also request actions based on that text. The operator supplies the policy
 and approvals, and the controller enforces them before passing a tool
 request to the worker.
+
+The local dashboard acts as the operator's terminal. It accepts browser
+actions from its own loopback origin. A reply refers to one displayed prompt,
+so a delayed reply cannot approve a later call. The dashboard is for a
+trusted local operator.
 
 The design trusts Docker and the Linux kernel. A shared kernel is still a
 shared dependency, a Docker daemon failure can prevent cleanup, and traces

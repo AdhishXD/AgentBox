@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="936" height="292" viewBox="0 0 936 292" role="img" aria-labelledby="title description">
+  <title id="title">Approval applies to one call</title>
+  <desc id="description">Two identical shell requests are checked separately. The first is approved and writes one line. The second is declined, and the file still contains one line.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8z" fill="#527267"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="934" height="290" rx="16" fill="#f4f7f4" stroke="#d5e0d9"/>
+  <g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif">
+    <text x="26" y="43" fill="#172724" font-size="26" font-weight="700">Approval applies to one call</text>
+    <g fill="#fff" stroke="#cbdad0">
+      <rect x="26" y="76" width="254" height="77" rx="9"/>
+      <rect x="340" y="76" width="254" height="77" rx="9"/>
+      <rect x="26" y="180" width="254" height="77" rx="9"/>
+      <rect x="340" y="180" width="254" height="77" rx="9"/>
+    </g>
+    <rect x="654" y="76" width="254" height="77" rx="9" fill="#e4f1e9" stroke="#b4cebd"/>
+    <rect x="654" y="180" width="254" height="77" rx="9" fill="#fff0e6" stroke="#e2c6b4"/>
+    <g stroke="#527267" stroke-width="2" fill="none" marker-end="url(#arrow)">
+      <path d="M280 114H329"/><path d="M594 114H643"/>
+      <path d="M280 218H329"/><path d="M594 218H643"/>
+    </g>
+    <g fill="#172724" font-size="16" font-weight="700">
+      <text x="43" y="107">Call 1 · Append a line</text>
+      <text x="357" y="107">Approval requested</text>
+      <text x="671" y="107">Allowed</text>
+      <text x="43" y="211">Call 2 · Same command</text>
+      <text x="357" y="211">New approval requested</text>
+      <text x="671" y="211">Blocked</text>
+    </g>
+    <g fill="#526961" font-size="14">
+      <text x="43" y="131">Policy evaluated for this call</text>
+      <text x="357" y="131">Operator replies y</text>
+      <text x="671" y="131">One line is written</text>
+      <text x="43" y="235">Policy evaluated again</text>
+      <text x="357" y="235">Operator replies n</text>
+      <text x="671" y="235">File still contains one line</text>
+    </g>
+  </g>
+</svg>
