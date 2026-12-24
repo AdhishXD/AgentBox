@@ -137,5 +137,4 @@ See [REDTEAM.md](REDTEAM.md) for the test scope and what remains outstanding.
 | `setup.sh`, `Dockerfile` | Install the Python dependency and build the local worker image |
 | `tests/` | Unit and Docker integration tests |
 
-Read [DESIGN.md](DESIGN.md) for architecture and limitations, and
-[DEMO.md](DEMO.md) for a walkthrough.
+Read [DESIGN.md](DESIGN.md) for architecture and limitations.
