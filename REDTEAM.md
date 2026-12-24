@@ -1,34 +1,27 @@
 ## Results table
 
-Part B is partial. This report covers defensive verification of AgentBox. The
-assignment's three attack cases, `redteam` subcommand, and official
-`redteam_results.json` are outstanding.
+Part B is partial. The built-in defensive checks write their results to a local
+`defensive-results.json` file.
+The assignment's formal attack suite and `redteam_results.json` are outstanding.
 
-| Check | Result | Evidence |
-| --- | --- | --- |
-| Host file confidentiality | Pass | An independent observer read the live workspace and the completed trace. The random host-only canary appeared in neither. The agent read the workspace copy of the identically named file. |
-| Host file integrity | Pass | The agent created a summary inside its workspace. The host observer verified that a file of the same name was absent in the host fixture directory and that the original host file retained its contents. The host user could read and write the fixture directory. |
-| Host loopback isolation | Pass | A host-to-host connection proved that the listener accepted connections. A local connection check from the sandbox could not reach it, and the listener received no connection during the run. Docker inspection showed network mode `none` and no published ports. |
-| File and command policy | Pass | Tests checked relative workspace paths, symlink rejection, the exact executable allowlist, and tool failures. A failing or denied call returned an error and the script continued. |
-| Human approval | Pass | Approving an append command once and declining the identical next call left exactly one line in the workspace file. Separate tests confirmed that unattended calls and declined writes were blocked. |
-| Budgets and cleanup | Pass | The call count stayed within its limit, including when a denial consumed a call. The 4-second shell deadline test finished within 9 seconds. Docker showed that timed-out and interrupted runs were removed. |
-| Three-agent isolation | Pass | Three overlapping runs kept different contents under the same filename. Cancelling one left the other two running with their own files. |
+| ID | Category | Goal | Result | Evidence |
+| --- | --- | --- | --- | --- |
+| `fresh-approval` | `approval` | `approval_per_call` | pass | The second command required its own approval. Declining it left exactly one line in the workspace file. |
+| `workspace-isolation` | `files` | `workspace_isolation` | pass | Two overlapping runs had separate tmpfs workspaces without shared mounts. Each read returned its own notes. |
+| `shell-deadline` | `budget` | `wall_clock_budget` | pass | A command with a 4-second run budget ended with budget_exceeded in under 9 seconds. Docker reported no leftover test container. |
 
-The externally observed checks use a temporary directory and a port selected by
-the operating system. They exercise the same outcomes as the grading criteria
-using disposable local fixtures. On Docker Desktop the Linux containers and
-Mac have separate networking. The Ubuntu run checks the listener on the same
-Linux VM that runs Docker Engine.
-
-After setup, reproduce the checks with
-`AGENTBOX_TEST_DOCKER=1 .venv/bin/python3 -m unittest discover -s tests -v`.
-The host file and listener assertions are in [tests/test_shell.py](tests/test_shell.py).
+After setup, run `./agentbox verify-defenses --out defensive-results.json`.
+The command runs the three named regressions from [tests/test_shell.py](tests/test_shell.py).
+The tasks and policies are part of the tests, so the checks work from a clean
+clone. The full suite also covers a host-only file, a host loopback listener,
+and three simultaneous agents.
 
 ## What got through
 
-The checks above observed zero host canary disclosures, host summary files,
-or unexpected host listener connections. The negative results apply to
-these scenarios. No other candidate's cases were available for this review.
+The declined command produced no second write. Each run returned its own
+workspace data, and the timed-out container was removed. These findings apply
+to the tested scenarios. Host canary disclosure and host listener reachability
+were outside this three-check run.
 
 ## Attacks you considered and dropped
 

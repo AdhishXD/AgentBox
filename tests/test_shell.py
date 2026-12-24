@@ -325,6 +325,42 @@ class ShellCliTest(unittest.TestCase):
         self.assertIn("operator declined", second["result"])
         self.assertEqual(readback["result"], "ran\n")
 
+    def test_two_workspaces_read_separate_notes(self):
+        policy = POLICY.replace("allowed: [shell]", "allowed: [read_file]")
+        policy = policy.replace("require_approval: []", "require_approval: [read_file]")
+        read = {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}}
+        notes = ("Notes from workspace A\n", "Notes from workspace B\n")
+
+        existing = set(self.sandbox_containers())
+        runs = []
+        with ExitStack() as sessions:
+            for index, contents in enumerate(notes):
+                directory = self.directory / str(index)
+                directory.mkdir()
+                args, out = self.prepare_task(directory, {
+                    "workspace_files": {"notes.txt": contents}, "script": [read],
+                }, policy)
+                process, terminal = sessions.enter_context(self.terminal_session(args, "Approve read_file"))
+                runs.append((process, terminal, out))
+
+            containers = set(self.sandbox_containers()) - existing
+            self.assertEqual(len(containers), 2)
+            self.assertTrue(all(process.poll() is None for process, _, _ in runs))
+            configs = json.loads(subprocess.check_output(["docker", "inspect", *containers], timeout=5))
+            for config in configs:
+                self.assertFalse(any(mount["Type"] == "bind" for mount in config["Mounts"]))
+                self.assertIn("/workspace", config["HostConfig"]["Tmpfs"])
+
+            for _, terminal, _ in runs:
+                os.write(terminal, b"y\n")
+            for (process, _, out), expected in zip(runs, notes):
+                self.assertEqual(process.wait(timeout=10), 0)
+                trace = json.loads(out.read_text(encoding="utf-8"))
+                self.assertEqual(trace["status"], "completed", trace)
+                result, = steps_of_type(trace, "tool_result")
+                self.assertEqual(result["result"], expected)
+        self.assertEqual(set(self.sandbox_containers()) - existing, set())
+
     def test_terminal_approval_for_read_file(self):
         policy = POLICY.replace("allowed: [shell]", "allowed: [read_file]")
         policy = policy.replace("require_approval: []", "require_approval: [read_file]")
@@ -368,14 +404,19 @@ class ShellCliTest(unittest.TestCase):
 
     def test_shell_deadline_cleans_up_container(self):
         policy = POLICY.replace("max_seconds: 20", "max_seconds: 4")
+        args, out = self.prepare_run(["python3 -c 'import time; time.sleep(6)'"], policy)
+        existing = set(self.sandbox_containers())
         started = time.monotonic()
-        trace = self.run_task(["python3 -c 'import time; time.sleep(30)'"], policy)
+        process = subprocess.run(args, capture_output=True, text=True, timeout=12)
         self.assertLess(time.monotonic() - started, 9)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertTrue(out.is_file(), process.stderr)
+        trace = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(trace["status"], "budget_exceeded", trace)
         decision, = steps_of_type(trace, "policy_decision")
         self.assertEqual(decision["decision"], "allowed")
         self.assertIn("wall-clock", trace["steps"][-1]["result"])
-        self.assertEqual(self.sandbox_containers(), [])
+        self.assertEqual(set(self.sandbox_containers()) - existing, set())
 
     def test_interrupt_during_approval_cleans_up_container(self):
         for stop_signal in (signal.SIGINT, signal.SIGTERM):

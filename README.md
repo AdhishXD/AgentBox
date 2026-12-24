@@ -6,6 +6,9 @@ container. The controller checks policy before each tool call.
 
 ## Setup and run
 
+Opening `agentbox` from macOS Finder displays command-line help. To start a
+task, use the `run` command from the AgentBox folder in Terminal.
+
 From Ubuntu 24.04 with Docker available to your user, run `./setup.sh`. Setup
 installs the Python dependency into `.venv` and builds the local image. The
 runtime uses the local image and disables implicit image pulls.

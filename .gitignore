@@ -1,2 +1,10 @@
 .venv/
 __pycache__/
+.DS_Store
+/.agentbox/
+/redteam/
+/task.json
+/policy.yaml
+/trace*.json
+/*-trace.json
+/defensive-results.json
