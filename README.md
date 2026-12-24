@@ -79,6 +79,21 @@ The trace records approval decisions, combined stdout and stderr, and the
 command's exit code. Combined output retains at most the first 64 KiB, with a
 trace flag and message when truncated.
 
+## Local dashboard
+
+With Docker running and setup complete, start `./agentbox ui` and open
+[127.0.0.1:8765](http://127.0.0.1:8765). Use `--port` to choose a different
+port. The dashboard only listens on the local loopback address.
+
+Edit the draft task and policy or load JSON and YAML files from the project
+folder. **Run agent** opens an interactive AgentBox terminal. Enter `y` or
+`n` at an approval prompt. **Stop run** interrupts the selected dashboard
+run. The container table shows active containers labeled by AgentBox,
+including runs started from a separate terminal.
+
+Open a recent run to see its task, policy, and final trace. The dashboard
+stores those snapshots in `.agentbox/runs/`, which Git ignores.
+
 ## Verify
 
 After setup, run `.venv/bin/python3 -m unittest discover -s tests -v` for unit

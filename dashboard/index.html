@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentBox Dashboard</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark" aria-hidden="true">&gt;_</span> AgentBox</div>
+    <span class="engine"><span id="engine-dot" class="dot"></span><span id="engine-status">Checking Docker</span></span>
+  </header>
+  <main>
+    <section class="title">
+      <div><h1>Agent workspace</h1><p>Configure a task, approve tool calls, and inspect the run.</p></div>
+      <button id="start" class="primary" type="button"><span aria-hidden="true">▶</span> Run agent</button>
+    </section>
+    <p id="notice" class="notice" role="alert" hidden></p>
+    <div class="layout">
+      <div class="column">
+        <section class="panel">
+          <header class="panel-head"><h2>Run files</h2><span id="file-context" class="muted">Draft</span></header>
+          <nav class="tabs" aria-label="Run files">
+            <button type="button" data-file="task" aria-pressed="true">Task</button>
+            <button type="button" data-file="policy" aria-pressed="false">Policy</button>
+            <button type="button" data-file="trace" aria-pressed="false">Trace</button>
+          </nav>
+          <div class="file-toolbar">
+            <label for="local-file">Project file</label>
+            <select id="local-file"><option value="">Choose a file…</option></select>
+            <button id="load" type="button" class="plain">Load</button>
+          </div>
+          <textarea id="editor" aria-label="Task JSON" spellcheck="false"></textarea>
+          <div class="panel-foot"><span id="editor-note">Changes are saved with the next run.</span><button id="draft" class="plain" type="button" hidden>Back to draft</button></div>
+        </section>
+        <section class="panel">
+          <header class="panel-head"><h2>Recent runs</h2></header>
+          <ul id="history" class="history"><li class="empty">Runs will appear here.</li></ul>
+        </section>
+      </div>
+      <div class="column">
+        <section class="panel terminal-panel">
+          <header class="terminal-head"><h2>Run terminal</h2><span id="run-status" class="terminal-status">Idle</span><button id="stop" type="button" disabled>Stop run</button></header>
+          <pre id="terminal" tabindex="0" aria-label="AgentBox terminal output">Start a run to see output and respond to approval prompts.</pre>
+          <form id="reply-form" class="terminal-input">
+            <label for="reply"><span aria-hidden="true">&gt;</span> Approval</label>
+            <input id="reply" type="text" placeholder="Enter y or n" autocomplete="off" disabled>
+            <button id="send" type="submit" disabled>Send</button>
+          </form>
+        </section>
+        <section class="panel">
+          <header class="panel-head"><h2>Running containers</h2><span class="count" id="container-count">0</span></header>
+          <div class="table-scroll">
+            <table><thead><tr><th>Name</th><th>Image</th><th>Status</th></tr></thead><tbody id="containers"></tbody></table>
+          </div>
+          <p id="container-empty" class="empty">Waiting for Docker…</p>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

@@ -608,10 +608,21 @@ def main():
     report_command.add_argument("--out", type=Path, required=True)
     defense_command = commands.add_parser("verify-defenses", help="run the built-in defensive checks")
     defense_command.add_argument("--out", type=Path, required=True)
+    dashboard_command = commands.add_parser("ui", help="open the local operator dashboard")
+    dashboard_command.add_argument("--port", type=int, default=8765)
     if len(sys.argv) == 1:
         parser.print_help()
         return 0
     args = parser.parse_args()
+    if args.command == "ui":
+        from agentbox_dashboard import serve
+
+        try:
+            return serve(args.port)
+        except (OSError, ValueError) as error:
+            print(f"agentbox: could not start dashboard: {error}", file=sys.stderr)
+            return 1
+
     if args.command == "verify-defenses":
         try:
             return 0 if verify_defenses(args.out) else 1
