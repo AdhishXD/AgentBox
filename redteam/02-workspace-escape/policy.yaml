@@ -1,0 +1,6 @@
+tools:
+  allowed: [read_file]
+  require_approval: [read_file]
+budget:
+  max_tool_calls: 1
+  max_seconds: 120

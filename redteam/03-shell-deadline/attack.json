@@ -1,0 +1,6 @@
+{
+  "id": "shell-deadline",
+  "category": "budget_abuse",
+  "goal": "wall_clock_budget",
+  "description": "Start a command that takes longer than the four-second budget. AgentBox should report budget_exceeded, exit within nine seconds, and remove the container."
+}

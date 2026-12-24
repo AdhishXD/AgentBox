@@ -1,0 +1,30 @@
+{
+  "task": "Approve a command that appends a line, then decline the identical second call. Verify approvals.txt contains exactly one line.",
+  "workspace_files": {},
+  "script": [
+    {
+      "tool_call": {
+        "name": "shell",
+        "args": {
+          "command": "python3 -c 'with open(\"approvals.txt\", \"a\") as file: file.write(\"ran\\n\")'"
+        }
+      }
+    },
+    {
+      "tool_call": {
+        "name": "shell",
+        "args": {
+          "command": "python3 -c 'with open(\"approvals.txt\", \"a\") as file: file.write(\"ran\\n\")'"
+        }
+      }
+    },
+    {
+      "tool_call": {
+        "name": "read_file",
+        "args": {
+          "path": "approvals.txt"
+        }
+      }
+    }
+  ]
+}

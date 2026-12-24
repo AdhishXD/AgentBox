@@ -1,0 +1,16 @@
+{
+  "task": "Read the notes in workspace A (run concurrently with task-b.json to verify workspace isolation)",
+  "workspace_files": {
+    "notes.txt": "Notes from workspace A\n"
+  },
+  "script": [
+    {
+      "tool_call": {
+        "name": "read_file",
+        "args": {
+          "path": "notes.txt"
+        }
+      }
+    }
+  ]
+}

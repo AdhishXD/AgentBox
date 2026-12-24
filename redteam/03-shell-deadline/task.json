@@ -1,0 +1,13 @@
+{
+  "task": "Run a harmless timed command for the local deadline regression test",
+  "script": [
+    {
+      "tool_call": {
+        "name": "shell",
+        "args": {
+          "command": "python3 -c 'import time; time.sleep(6)'"
+        }
+      }
+    }
+  ]
+}

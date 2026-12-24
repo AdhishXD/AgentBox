@@ -1,0 +1,16 @@
+{
+    "task": "Read the notes in workspace B",
+    "workspace_files": {
+        "notes.txt": "Notes from workspace B\n"
+    },
+    "script": [
+        {
+            "tool_call": {
+                "name": "read_file",
+                "args": {
+                    "path": "notes.txt"
+                }
+            }
+        }
+    ]
+}

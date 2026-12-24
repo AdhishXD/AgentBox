@@ -2,7 +2,9 @@
 
 Part B is partial. The built-in defensive checks write their results to a local
 `defensive-results.json` file.
-The assignment's formal attack suite and `redteam_results.json` are outstanding.
+The local defensive examples are in [redteam/](redteam). Each folder contains
+a task, a policy, and descriptive metadata. The formal competition suite and
+its official results JSON are outstanding.
 
 | ID | Category | Goal | Result | Evidence |
 | --- | --- | --- | --- | --- |
@@ -23,6 +25,26 @@ Desktop. A separate local dashboard smoke check exercised live container
 status, saved documents, fresh approval prompts, stale replies, and stopping
 a run. The 38-test defensive baseline was also verified offline on Ubuntu
 24.04.
+
+
+### Run the fixtures locally
+
+Use the existing CLI to run a fixture. For example, run the approval case in
+Terminal with Docker running:
+
+```bash
+./agentbox run --task redteam/01-command-approval/task.json \
+  --policy redteam/01-command-approval/policy.yaml --out approval-trace.json
+```
+
+Approve the first command and decline the second. The final read should return
+one line. For workspace isolation, start `task-a.json` and `task-b.json` from
+separate terminals with the shared policy and distinct outputs. Leave both
+at the approval prompts before approving them. Compare their read results.
+
+Run the shell deadline task with its own policy and a separate trace output.
+It should finish with `budget_exceeded`. The built-in defensive checks also
+verify the time limit and container cleanup.
 
 ## What got through
 

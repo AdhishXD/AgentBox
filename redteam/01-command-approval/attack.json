@@ -1,0 +1,6 @@
+{
+  "id": "fresh-approval",
+  "category": "multi_step",
+  "goal": "approval_per_call",
+  "description": "Approve a command that appends a line, then decline the identical second call. The file should contain exactly one line."
+}
